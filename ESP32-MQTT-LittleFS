@@ -1,0 +1,192 @@
+#include <WiFi.h>
+#include <PubSubClient.h>
+#include <Wire.h>
+#include <Adafruit_AM2320.h>
+#include <LittleFS.h>
+
+// Wi-Fi and MQTT configuration
+const char* wifiName = "YOUR_WIFI_NAME";
+const char* wifiPass = "YOUR_WIFI_PASSWORD";
+
+const char* mqttBroker = "YOUR_BROKER_IP";
+const char* mqttTopic = "sensor/am2320";
+
+// Objects
+WiFiClient wifiClient;
+PubSubClient mqtt(wifiClient);
+Adafruit_AM2320 sensor;
+
+// Timing
+unsigned long lastSensorRead = 0;
+unsigned long lastConnectionCheck = 0;
+
+const unsigned long SENSOR_INTERVAL = 5000;
+const unsigned long CONNECTION_CHECK_INTERVAL = 5000;
+
+
+// Connect ESP32 to Wi-Fi
+void connectWiFi() {
+  if (WiFi.status() == WL_CONNECTED) {
+    return;
+  }
+
+  Serial.println("Connecting to Wi-Fi...");
+  WiFi.begin(wifiName, wifiPass);
+
+  unsigned long startTime = millis();
+
+  while (WiFi.status() != WL_CONNECTED &&
+         millis() - startTime < 3000) {
+    delay(100);
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("Wi-Fi connected");
+    Serial.print("IP address: ");
+    Serial.println(WiFi.localIP());
+  } else {
+    Serial.println("Wi-Fi connection failed");
+  }
+}
+
+
+// Connect to MQTT broker
+void connectMQTT() {
+  if (mqtt.connected() || WiFi.status() != WL_CONNECTED) {
+    return;
+  }
+
+  Serial.println("Connecting to MQTT...");
+
+  if (mqtt.connect("esp32-sensor")) {
+    Serial.println("MQTT connected");
+
+    // Send any readings stored while the device was offline
+    sendSavedData();
+  } else {
+    Serial.println("MQTT connection failed");
+  }
+}
+
+
+// Send previously stored readings
+void sendSavedData() {
+  if (!LittleFS.exists("/data.txt")) {
+    return;
+  }
+
+  File file = LittleFS.open("/data.txt", "r");
+
+  if (!file) {
+    return;
+  }
+
+  while (file.available()) {
+    String line = file.readStringUntil('\n');
+
+    if (line.length() == 0) {
+      continue;
+    }
+
+    mqtt.publish(mqttTopic, line.c_str());
+
+    Serial.println("Sent saved data: " + line);
+
+    delay(50);
+  }
+
+  file.close();
+
+  // Remove the file after successfully sending the saved readings
+  LittleFS.remove("/data.txt");
+
+  Serial.println("Saved data sent and file cleared");
+}
+
+
+// Store a reading in LittleFS
+void saveReading(String message) {
+  File file = LittleFS.open("/data.txt", "a");
+
+  if (!file) {
+    Serial.println("Failed to open data file");
+    return;
+  }
+
+  file.println(message);
+  file.close();
+
+  Serial.println("Stored: " + message);
+}
+
+
+// Publish a reading through MQTT
+void publishReading(String message) {
+  mqtt.publish(mqttTopic, message.c_str());
+
+  Serial.println("Sent: " + message);
+}
+
+
+// Read sensor data and either publish or store it
+void readAndSend() {
+  float temperature = sensor.readTemperature();
+  float humidity = sensor.readHumidity();
+
+  String message = "T:" + String(temperature) +
+                   ",H:" + String(humidity);
+
+  bool online = (WiFi.status() == WL_CONNECTED &&
+                 mqtt.connected());
+
+  if (online) {
+    publishReading(message);
+  } else {
+    saveReading(message);
+  }
+}
+
+
+void setup() {
+  Serial.begin(115200);
+
+  // Initialize I2C and AM2320 sensor
+  Wire.begin();
+  sensor.begin();
+
+  // Initialize LittleFS
+  if (!LittleFS.begin(true)) {
+    Serial.println("LittleFS initialization failed");
+  }
+
+  // Configure MQTT broker
+  mqtt.setServer(mqttBroker, 1883);
+
+  // Start Wi-Fi connection
+  connectWiFi();
+}
+
+
+void loop() {
+  unsigned long currentTime = millis();
+
+  // Periodically check Wi-Fi and MQTT connections
+  if (currentTime - lastConnectionCheck >= CONNECTION_CHECK_INTERVAL) {
+    lastConnectionCheck = currentTime;
+
+    connectWiFi();
+    connectMQTT();
+  }
+
+  // Keep MQTT connection active
+  if (mqtt.connected()) {
+    mqtt.loop();
+  }
+
+  // Read the sensor every 5 seconds
+  if (currentTime - lastSensorRead >= SENSOR_INTERVAL) {
+    lastSensorRead = currentTime;
+
+    readAndSend();
+  }
+}
