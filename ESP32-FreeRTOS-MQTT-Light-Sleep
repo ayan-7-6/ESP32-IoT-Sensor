@@ -1,0 +1,320 @@
+#include <WiFi.h>
+#include <PubSubClient.h>
+#include <Wire.h>
+#include <Adafruit_AM2320.h>
+#include <LittleFS.h>
+#include <esp_sleep.h>
+
+// Wi-Fi and MQTT configuration
+const char* wifiName = "YOUR_WIFI_NAME";
+const char* wifiPass = "YOUR_WIFI_PASSWORD";
+
+const char* mqttBroker = "YOUR_BROKER_IP";
+const char* mqttTopic = "sensor/am2320";
+
+#define BUTTON_PIN GPIO_NUM_33
+
+// Objects
+WiFiClient wifiClient;
+PubSubClient mqtt(wifiClient);
+Adafruit_AM2320 sensor;
+
+// Indicates that previously stored data is being transmitted
+volatile bool sendingSavedData = false;
+
+
+// Connect to Wi-Fi
+void connectWiFi() {
+  if (WiFi.status() == WL_CONNECTED) {
+    return;
+  }
+
+  Serial.println("Connecting to Wi-Fi...");
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(wifiName, wifiPass);
+
+  unsigned long startTime = millis();
+
+  while (WiFi.status() != WL_CONNECTED &&
+         millis() - startTime < 10000) {
+    delay(500);
+    Serial.print(".");
+  }
+
+  Serial.println();
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("Wi-Fi connected");
+    Serial.print("IP address: ");
+    Serial.println(WiFi.localIP());
+  } else {
+    Serial.println("Wi-Fi connection failed");
+  }
+}
+
+
+// Connect to MQTT broker
+void connectMQTT() {
+  if (mqtt.connected()) {
+    return;
+  }
+
+  if (WiFi.status() != WL_CONNECTED) {
+    return;
+  }
+
+  Serial.println("Connecting to MQTT...");
+
+  if (mqtt.connect("ESP32-AM2320")) {
+    Serial.println("MQTT connected");
+
+    // Send readings that were saved while offline
+    sendSavedData();
+  } else {
+    Serial.print("MQTT connection failed, rc=");
+    Serial.println(mqtt.state());
+  }
+}
+
+
+// Save a sensor reading to LittleFS
+void saveReading(String message) {
+  File file = LittleFS.open("/data.txt", FILE_APPEND);
+
+  if (!file) {
+    Serial.println("Failed to open data file");
+    return;
+  }
+
+  file.println(message);
+  file.close();
+
+  Serial.println("Saved: " + message);
+}
+
+
+// Send previously stored readings
+void sendSavedData() {
+  if (!LittleFS.exists("/data.txt")) {
+    return;
+  }
+
+  sendingSavedData = true;
+
+  Serial.println("Sending saved data...");
+
+  File file = LittleFS.open("/data.txt", FILE_READ);
+
+  if (!file) {
+    Serial.println("Failed to open saved data");
+    sendingSavedData = false;
+    return;
+  }
+
+  while (file.available()) {
+    String line = file.readStringUntil('\n');
+    line.trim();
+
+    if (line.length() == 0) {
+      continue;
+    }
+
+    if (mqtt.connected()) {
+      mqtt.publish(mqttTopic, line.c_str());
+
+      Serial.println("Sent saved data: " + line);
+
+      delay(100);
+    } else {
+      Serial.println("MQTT disconnected while sending saved data");
+      break;
+    }
+  }
+
+  file.close();
+
+  // Delete stored data after transmission is complete
+  if (mqtt.connected()) {
+    LittleFS.remove("/data.txt");
+    Serial.println("Saved data file deleted");
+  }
+
+  sendingSavedData = false;
+
+  Serial.println("Finished sending saved data");
+}
+
+
+// Publish the current sensor reading
+void publishReading(String message) {
+  if (mqtt.connected()) {
+    mqtt.publish(mqttTopic, message.c_str());
+
+    Serial.println("Published: " + message);
+  } else {
+    Serial.println("MQTT is not connected");
+  }
+}
+
+
+// Read the sensor and either publish or save the data
+void readAndSend() {
+  float temperature = sensor.readTemperature();
+  float humidity = sensor.readHumidity();
+
+  String message =
+    "T:" + String(temperature, 2) +
+    ",H:" + String(humidity, 2);
+
+  bool online =
+    WiFi.status() == WL_CONNECTED &&
+    mqtt.connected() &&
+    !sendingSavedData;
+
+  if (online) {
+    publishReading(message);
+  } else {
+    saveReading(message);
+  }
+}
+
+
+// Put the ESP32 into Light Sleep
+void goToSleep() {
+  // Do not sleep while saved data is being transmitted
+  if (sendingSavedData) {
+    Serial.println("Skipping sleep - sending saved data");
+    return;
+  }
+
+  Serial.println("Preparing for Light Sleep...");
+
+  // Disconnect MQTT
+  mqtt.disconnect();
+
+  // Turn Wi-Fi off
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+
+  // Wake up after 60 seconds
+  esp_sleep_enable_timer_wakeup(60ULL * 1000000ULL);
+
+  // Wake up when GPIO 33 is pulled LOW
+  esp_sleep_enable_ext0_wakeup(BUTTON_PIN, 0);
+
+  Serial.println(
+    "Sleeping for 60 seconds or until button press..."
+  );
+
+  delay(100);
+
+  // Enter Light Sleep
+  esp_light_sleep_start();
+
+  // Execution continues here after waking up
+  Serial.println("Wakeup!");
+
+  // Turn Wi-Fi back on
+  WiFi.mode(WIFI_STA);
+}
+
+
+// Wi-Fi and MQTT task - Core 0
+void wifiTask(void* pvParameters) {
+  while (1) {
+    connectWiFi();
+    connectMQTT();
+
+    if (mqtt.connected()) {
+      mqtt.loop();
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(1000));
+  }
+}
+
+
+// Sensor task - Core 1
+void sensorTask(void* pvParameters) {
+  while (1) {
+    readAndSend();
+
+    vTaskDelay(pdMS_TO_TICKS(5000));
+  }
+}
+
+
+// Light Sleep task - Core 1
+void sleepTask(void* pvParameters) {
+  while (1) {
+    // Wait 10 seconds before entering Light Sleep
+    vTaskDelay(pdMS_TO_TICKS(10000));
+
+    goToSleep();
+  }
+}
+
+
+void setup() {
+  Serial.begin(115200);
+
+  // Initialize I2C
+  Wire.begin();
+
+  // Initialize AM2320 sensor
+  sensor.begin();
+
+  // Initialize LittleFS
+  if (!LittleFS.begin(true)) {
+    Serial.println("LittleFS mount failed");
+  } else {
+    Serial.println("LittleFS mounted");
+  }
+
+  // Configure button
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+
+  // Configure MQTT broker
+  mqtt.setServer(mqttBroker, 1883);
+
+  Serial.println("System started");
+
+  // Wi-Fi + MQTT task on Core 0
+  xTaskCreatePinnedToCore(
+    wifiTask,
+    "WiFi Task",
+    4096,
+    NULL,
+    2,
+    NULL,
+    0
+  );
+
+  // Sensor task on Core 1
+  xTaskCreatePinnedToCore(
+    sensorTask,
+    "Sensor Task",
+    4096,
+    NULL,
+    1,
+    NULL,
+    1
+  );
+
+  // Light Sleep task on Core 1
+  xTaskCreatePinnedToCore(
+    sleepTask,
+    "Sleep Task",
+    4096,
+    NULL,
+    1,
+    NULL,
+    1
+  );
+}
+
+
+void loop() {
+  // Tasks handle the application
+}
