@@ -1,0 +1,86 @@
+#include <Wire.h>
+#include <SPI.h>
+#include <SD.h>
+#include <Adafruit_AM2320.h>
+#include <LiquidCrystal_I2C.h>
+
+Adafruit_AM2320 sensor;
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+#define SD_CS_PIN 5
+
+File myFile;
+
+void setup() {
+  Wire.begin(21, 22);
+  sensor.begin();
+
+  lcd.init();
+  lcd.backlight();
+
+  // Initialize SD card
+  if (!SD.begin(SD_CS_PIN)) {
+    lcd.print("SD Card Error");
+    while (1);
+  }
+  SD.remove("/log.txt");
+
+  // Take and save 10 temperature/humidity readings
+  for (int i = 1; i <= 10; i++) {
+    float temperature = sensor.readTemperature();
+    float humidity = sensor.readHumidity();
+
+    myFile = SD.open("/log.txt", FILE_APPEND);
+
+    if (myFile) {
+      myFile.print("Temp: ");
+      myFile.print(temperature);
+      myFile.print(" C   Hum: ");
+      myFile.print(humidity);
+      myFile.println(" %");
+
+      myFile.close();
+    }
+
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("Saving reading");
+
+    lcd.setCursor(0, 1);
+    lcd.print(i);
+    lcd.print(" of 10");
+
+    delay(3000);
+  }
+
+  lcd.clear();
+}
+
+void loop() {
+  myFile = SD.open("/log.txt");
+
+  if (myFile) {
+    while (myFile.available()) {
+      String line = myFile.readStringUntil('\n');
+      line.trim();
+
+      if (line.length() > 0) {
+        scrollText(line);
+      }
+    }
+
+    myFile.close();
+  }
+}
+
+void scrollText(String text) {
+  // Add spaces so the text can smoothly scroll across the LCD
+  text = "                " + text + "                ";
+
+  for (int i = 0; i <= text.length() - 16; i++) {
+    lcd.setCursor(0, 1);
+    lcd.print(text.substring(i, i + 16));
+
+    delay(300);
+  }
+}
